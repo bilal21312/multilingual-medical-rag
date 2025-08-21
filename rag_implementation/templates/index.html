@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Medical Knowledge Base</title>
+    <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+    <style>
+        @font-face {
+            font-family: 'Jameel Noori Nastaleeq';
+            src: url('https://fonts.googleapis.com/earlyaccess/noori-nastaliq.woff2') format('woff2');
+        }
+        .urdu-text {
+            font-family: 'Jameel Noori Nastaleeq', serif;
+            direction: rtl;
+            text-align: right;
+            line-height: 2;
+        }
+        .loading {
+            display: none;
+        }
+        .loading.active {
+            display: block;
+        }
+        .response-container {
+            max-height: 500px;
+            overflow-y: auto;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+    <div class="container mx-auto px-4 py-8">
+        <h1 class="text-3xl font-bold text-center mb-8">Multilingual Medical Knowledge Base</h1>
+        
+        <!-- Query Form -->
+        <div class="max-w-3xl mx-auto bg-white rounded-lg shadow-md p-6 mb-6">
+            <div class="mb-4">
+                <label for="language" class="block text-sm font-medium text-gray-700 mb-2">Language</label>
+                <select id="language" class="w-full p-2 border rounded-md">
+                    <option value="english">English</option>
+                    <option value="urdu">اردو</option>
+                </select>
+            </div>
+            
+            <div class="mb-4">
+                <label for="query" class="block text-sm font-medium text-gray-700 mb-2">Your Question</label>
+                <textarea id="query" rows="3" class="w-full p-2 border rounded-md" 
+                    placeholder="Enter your medical question here..."></textarea>
+            </div>
+            
+            <button id="submit" class="w-full bg-blue-600 text-white py-2 px-4 rounded-md hover:bg-blue-700 transition-colors">
+                Ask Question
+            </button>
+        </div>
+
+        <!-- Loading Indicator -->
+        <div class="loading max-w-3xl mx-auto text-center py-4">
+            <div class="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+            <p class="mt-2 text-gray-600">Processing your question...</p>
+        </div>
+        
+        <!-- Response Container -->
+        <div id="response-container" class="max-w-3xl mx-auto bg-white rounded-lg shadow-md p-6 hidden">
+            <div class="mb-4">
+                <h2 class="text-lg font-semibold mb-2">Response:</h2>
+                <div id="response-text" class="text-gray-700 whitespace-pre-wrap"></div>
+            </div>
+            
+            <div id="sources-container" class="mt-4 pt-4 border-t border-gray-200">
+                <h3 class="text-sm font-semibold text-gray-600 mb-2">Sources:</h3>
+                <ul id="sources-list" class="text-sm text-gray-500"></ul>
+            </div>
+
+            <div id="cache-info" class="mt-4 text-sm text-gray-500"></div>
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', function() {
+            const languageSelect = document.getElementById('language');
+            const queryInput = document.getElementById('query');
+            const submitButton = document.getElementById('submit');
+            const loading = document.querySelector('.loading');
+            const responseContainer = document.getElementById('response-container');
+            const responseText = document.getElementById('response-text');
+            const sourcesList = document.getElementById('sources-list');
+            const cacheInfo = document.getElementById('cache-info');
+
+            function updateTextDirection(element, language) {
+                if (language === 'urdu') {
+                    element.classList.add('urdu-text');
+                    element.setAttribute('dir', 'rtl');
+                } else {
+                    element.classList.remove('urdu-text');
+                    element.setAttribute('dir', 'ltr');
+                }
+            }
+
+            languageSelect.addEventListener('change', function() {
+                updateTextDirection(queryInput, this.value);
+                updateTextDirection(responseText, this.value);
+                queryInput.placeholder = this.value === 'urdu' ? 'اپنا سوال یہاں لکھیں...' : 'Enter your medical question here...';
+            });
+
+            submitButton.addEventListener('click', async function() {
+                const query = queryInput.value.trim();
+                const language = languageSelect.value;
+
+                if (!query) {
+                    alert(language === 'urdu' ? 'براہ کرم سوال درج کریں' : 'Please enter a question');
+                    return;
+                }
+
+                loading.classList.add('active');
+                responseContainer.classList.add('hidden');
+                submitButton.disabled = true;
+
+                try {
+                    const response = await fetch('/query', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify({ query, language })
+                    });
+
+                    const data = await response.json();
+
+                    responseText.textContent = data.response;
+                    updateTextDirection(responseText, language);
+                    
+                    // Update sources
+                    sourcesList.innerHTML = '';
+                    if (data.sources && data.sources.length > 0) {
+                        data.sources.forEach(source => {
+                            const li = document.createElement('li');
+                            li.textContent = `${source.text} (Relevance: ${source.score})`;
+                            sourcesList.appendChild(li);
+                        });
+                    }
+
+                    // Show cache status
+                    cacheInfo.textContent = data.cached ? 
+                        (language === 'urdu' ? 'کیش سے حاصل کردہ جواب' : 'Retrieved from cache') : 
+                        (language === 'urdu' ? 'نیا جواب' : 'New response');
+                    
+                    responseContainer.classList.remove('hidden');
+                } catch (error) {
+                    responseText.textContent = language === 'urdu' ? 
+                        'درخواست پر کارروائی میں خامی۔ براہ کرم دوبارہ کوشش کریں۔' : 
+                        'Error processing your request. Please try again.';
+                    responseContainer.classList.remove('hidden');
+                } finally {
+                    loading.classList.remove('active');
+                    submitButton.disabled = false;
+                }
+            });
+        });
+    </script>
+</body>
+</html> 

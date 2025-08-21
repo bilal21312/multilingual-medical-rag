@@ -1,1 +1,39 @@
-.env 
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment & secrets
+*.env
+rag_implementation/.env
+
+# Local data and caches
+rag_implementation/cache/
+rag_implementation/cache/response_cache.db
+rag_implementation/results/
+
+# Logs
+*.log
+
+# Node (if any UI assets added later)
+node_modules/
+
+

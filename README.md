@@ -1,91 +1,118 @@
-# Multilingual Knowledge Base
+## Multilingual Knowledge Base (RAG)
 
-A multilingual RAG (Retrieval-Augmented Generation) system that processes and retrieves information from medical documents in English and Urdu. The system uses advanced embedding models and vector search to enable efficient cross-lingual information retrieval.
+A Retrieval-Augmented Generation (RAG) system that answers medical questions in English and Urdu using locally indexed PDF documents and a fallback web search, combined with an LLM for response generation. It includes a Flask API/UI, Pinecone vector search, sentence-transformers for multilingual embeddings, and an SQLite cache to reduce repeated LLM calls.
 
-## Features
+### Features
+- Multilingual support: English and Urdu
+- PDF ingestion with multiple chunking strategies: fixed, sentence, paragraph
+- Vector search with Pinecone across multiple embedding models
+- LLM response generation via Groq API
+- Flask app with endpoints for querying, health check, cache viewing, and clearing
+- SQLite-based response cache and JSON result logging
 
-- 🌐 Multilingual Support (English and Urdu)
-- 📄 PDF Document Processing
-- 🔍 Advanced Semantic Search
-- 🤖 Multiple Embedding Models Support
-- 📊 Vector Database Integration (Pinecone)
-- 🕷️ Automated Medical Document Scraping
-
-## Project Structure
-
+### Repository structure
 ```
-.
-├── scrapper/
-│   ├── medlineplus_pdf_scraper.py   # Scrapes medical documents from MedlinePlus
-│   └── data/
-│       └── medlineplus/
-│           ├── english/             # English PDFs storage
-│           └── urdu/                # Urdu PDFs storage
-│
-├── rag_implementation/
-│   ├── process_documents.py         # Document processing and embedding generation
-│   ├── query_embeddings.py          # Query processing and vector search
-│   └── results/                     # Query results storage
+rag_implementation/
+  app.py                      # Flask server and routes
+  rag_llm.py                  # RAG system orchestration and LLM calls
+  query_embeddings.py         # Pinecone queries and model selection
+  process_documents.py        # PDF ingestion and upsert to Pinecone
+  cache_manager.py            # SQLite cache for responses
+  templates/index.html        # Simple UI
+  cache/response_cache.db     # Cache database (generated)
+  results/                    # RAG result logs (generated)
+
+scrapper/
+  medlineplus_pdf_scraper.py  # Scraper for PDFs (optional)
+  data/medlineplus/...        # English/Urdu PDFs
 ```
 
-## Setup
+### Prerequisites
+- Python 3.9+
+- Pinecone account and indexes
+- Groq API key
 
-1. Clone the repository:
+### Installation
 ```bash
-git clone [repository-url]
-cd Multilingual-Knowledge-Base
+python -m venv .venv
+.venv\\Scripts\\activate  # Windows
+# source .venv/bin/activate  # macOS/Linux
+
+pip install --upgrade pip
+pip install flask python-dotenv sentence-transformers pinecone-client numpy PyPDF2 requests
+# If needed for sentence-transformers:
+pip install torch --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
-2. Install dependencies:
+### Environment variables
+Create a `.env` file inside `rag_implementation/` (not at repo root):
+```env
+# LLM
+GROQ_API_KEY=YOUR_GROQ_API_KEY
+
+# Pinecone
+PINECONE_API_KEY=YOUR_PINECONE_API_KEY
+PINECONE_INDEX1=medical-qa-384d    # 384-dimension index name
+PINECONE_INDEX2=medical-qa-768d    # 768-dimension index name
+```
+
+Notes:
+- `rag_llm.py` loads `.env` from `rag_implementation/.env` specifically.
+- `query_embeddings.py` expects two Pinecone indexes provided by env vars above.
+
+### Data ingestion (PDFs -> Pinecone)
+`process_documents.py` reads PDFs and upserts chunk embeddings to Pinecone using multiple models and chunk strategies.
+
+Run with your data directory path (recommended):
 ```bash
-pip install -r requirements.txt
+python rag_implementation/process_documents.py "D:\\path\\to\\scrapper\\data\\medlineplus"
 ```
 
-3. Environment Setup:
-   - Create a `.env` file in the root directory
-   - Add your Pinecone credentials:
-   ```
-   PINECONE_API_KEY=your_api_key
-   PINECONE_INDEX1=your_384d_index
-   PINECONE_INDEX2=your_768d_index
-   ```
+If no argument is provided, the script has a Windows-specific default path. Prefer passing your own path explicitly.
 
-## Usage
-
-### 1. Scraping Medical Documents
-
-To scrape medical documents from MedlinePlus:
+### Running the Flask app
 ```bash
-python scrapper/medlineplus_pdf_scraper.py
+python rag_implementation/app.py
+# App runs on http://localhost:5000
 ```
 
-### 2. Processing Documents
+### API endpoints
+- POST `/query`
+  - Body: `{ "query": "string", "language": "english" | "urdu" }`
+  - Response: `{ success, response, cached, sources, source_type }`
 
-To process documents and generate embeddings:
-```bash
-python rag_implementation/process_documents.py
-```
+- GET `/health`
+  - Response: `{ status, rag_system, cache }`
 
-### 3. Querying the Knowledge Base
+- GET `/get-cached`
+  - Returns all cached responses from SQLite
 
-Use the query system to search across documents:
-```bash
-python rag_implementation/query_embeddings.py
-```
+- POST `/clear-cache`
+  - Clears the response cache
 
-## Supported Models
+### How it works
+1. Query comes in with a language tag.
+2. `query_embeddings.py` queries Pinecone using multiple embedding models and aggregates top matches per chunking strategy.
+3. `rag_llm.py` builds a language-appropriate prompt using the retrieved contexts.
+4. Groq LLM generates the final answer. The answer and contexts are cached and logged.
+5. If no local context is found, a lightweight web search is attempted and noted in the response.
 
-The system supports multiple embedding models:
-- `mpnet-base`: Multilingual MPNet (768 dimensions)
-- `minilm-l12`: Multilingual MiniLM (384 dimensions)
-- `all-mpnet`: All-MPNet (768 dimensions)
+### Caching and results
+- Cache DB: `rag_implementation/cache/response_cache.db`
+- Logged results: `rag_implementation/results/rag_results_*.json`
 
-## Vector Database
+### Troubleshooting
+- Empty results from Pinecone:
+  - Ensure both indexes exist and match dimensions 384 and 768.
+  - Confirm `.env` values for `PINECONE_INDEX1` and `PINECONE_INDEX2`.
+  - Make sure ingestion ran successfully and documents were upserted.
+- Unicode on Windows terminal:
+  - `process_documents.py` sets code page 65001 automatically; use a UTF-8 compatible terminal.
+- LLM errors:
+  - Verify `GROQ_API_KEY` is valid and the model `llama-3.1-8b-instant` is accessible.
 
-The project uses Pinecone as the vector database with:
-- 384-dimensional index for lighter models
-- 768-dimensional index for full-size models
+### Security
+- Do not commit `.env`, cache DB, or generated results.
+- Review result files before sharing; they may include excerpts of source content.
 
-## Contributing
 
-Feel free to open issues or submit pull requests for any improvements.

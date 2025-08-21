@@ -6,26 +6,17 @@ from sentence_transformers import SentenceTransformer
 from pinecone import Pinecone
 from dotenv import load_dotenv
 import numpy as np
-import json
-import time
 from datetime import datetime
-import logging
-import sys
 
-logging.basicConfig(format='%(asctime)s - %(message)s', level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-BATCH_SIZE = 100
-MAX_RETRIES = 3
-RETRY_DELAY = 2
+if os.name == 'nt':
+    os.system('chcp 65001')
 
 CHUNK_CONFIGS = {
-    'fixed': {'size': 200, 'overlap': 20},
+    'fixed': {'size': 200, 'overlap': 50},
     'sentence': {'max_size': 200, 'min_size': 50},
     'paragraph': {'max_size': 300, 'min_size': 100}
 }
 
-# Model configurations
 MODEL_CONFIGS = {
     'mpnet-base': {
         'path': 'sentence-transformers/paraphrase-multilingual-mpnet-base-v2',
@@ -41,75 +32,66 @@ MODEL_CONFIGS = {
     }
 }
 
-def get_namespace(model_name: str, language: str, chunk_strategy: str) -> str:
-    return f"{model_name}/{language}/{chunk_strategy}"
-
-def init_pinecone():
-    load_dotenv()
-    
-    api_key = os.getenv('PINECONE_API_KEY')
-    index1_name = os.getenv('PINECONE_INDEX1')
-    index2_name = os.getenv('PINECONE_INDEX2')
-    
-    if not all([api_key, index1_name, index2_name]):
-        raise ValueError("Missing Pinecone environment variables")
-    
-    pc = Pinecone(api_key=api_key)
-    
-    index_768d = pc.Index(index2_name)
-    index_384d = pc.Index(index1_name)
-    
-    try:
-        stats_768d = index_768d.describe_index_stats()
-        stats_384d = index_384d.describe_index_stats()
-        logger.info(f"768d index namespaces: {stats_768d.get('namespaces', {}).keys()}")
-        logger.info(f"384d index namespaces: {stats_384d.get('namespaces', {}).keys()}")
-    except Exception as e:
-        logger.warning(f"Could not fetch namespace stats: {e}")
-    
-    return index_768d, index_384d
-
-def init_models():
-    models = {}
-    for name, config in MODEL_CONFIGS.items():
-        try:
-            logger.info(f"Loading model: {name} from {config['path']}")
-            model = SentenceTransformer(config['path'])
-            models[name] = {
-                'model': model,
-                'dimension': config['dimension']
-            }
-            logger.info(f"Successfully loaded model: {name}")
-        except Exception as e:
-            logger.error(f"Failed to load model {name}: {str(e)}")
-    return models
-
-def read_pdf(pdf_path):
+def read_pdf(pdf_path, language):
+    """Read PDF while preserving original text formatting."""
     try:
         with open(pdf_path, 'rb') as file:
             reader = PyPDF2.PdfReader(file)
-            text = ' '.join(page.extract_text() for page in reader.pages)
-            return text.strip()
-    except:
+            text_parts = []
+            
+            for page in reader.pages:
+                text = page.extract_text()
+                if text:
+                    if language.lower() == 'urdu':
+                        text = re.sub(r'\s*\n\s*', '\n', text)
+                    else:
+                        text = re.sub(r'\s+', ' ', text)
+                    text_parts.append(text.strip())
+            
+            return '\n'.join(text_parts)
+    except Exception as e:
         return None
 
-def clean_text(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r'\s+', ' ', text)
-    text = re.sub(r'[^\w\s\u0600-\u06FF.!?।؟]', ' ', text)
-    return re.sub(r'\s+', ' ', text).strip()
+def create_fixed_chunks(text, size, overlap, language):
+    """Create fixed-size chunks with language-specific handling."""
+    if language.lower() == 'urdu':
+        lines = text.split('\n')
+        chunks = []
+        current_chunk = []
+        current_length = 0
+        
+        for line in lines:
+            if not line.strip():
+                continue
+                
+            if current_length + len(line) > size and current_chunk:
+                chunks.append('\n'.join(current_chunk))
+                overlap_lines = current_chunk[-2:] if len(current_chunk) > 2 else current_chunk
+                current_chunk = overlap_lines + [line]
+                current_length = sum(len(l) for l in current_chunk)
+            else:
+                current_chunk.append(line)
+                current_length += len(line)
+        
+        if current_chunk:
+            chunks.append('\n'.join(current_chunk))
+    else:
+        words = text.split()
+        chunks = [
+            ' '.join(words[i:i + size])
+            for i in range(0, len(words), size - overlap)
+            if len(words[i:i + size]) >= size // 2
+        ]
+    
+    return chunks
 
-def create_fixed_chunks(text: str, size: int, overlap: int) -> list:
-    words = text.split()
-    return [
-        ' '.join(words[i:i + size])
-        for i in range(0, len(words), size - overlap)
-        if len(words[i:i + size]) >= size // 2
-    ]
-
-def create_sentence_chunks(text: str, max_size: int, min_size: int) -> list:
-    sentences = re.split(r'(?<=[.!?।؟])\s+', text)
+def create_sentence_chunks(text, max_size, min_size, language):
+    """Create sentence-based chunks preserving original formatting."""
+    if language.lower() == 'urdu':
+        sentences = re.split(r'(?<=[۔؟!.])\s*(?=\S)', text)
+    else:
+        sentences = re.split(r'(?<=[.!?])\s*', text)
+    
     chunks = []
     current_chunk = []
     current_length = 0
@@ -119,23 +101,29 @@ def create_sentence_chunks(text: str, max_size: int, min_size: int) -> list:
         if not sentence:
             continue
         
-        words = len(sentence.split())
-        if current_length + words > max_size and current_chunk:
-            if current_length >= min_size:
-                chunks.append(' '.join(current_chunk))
+        new_length = len(sentence) if language.lower() == 'urdu' else len(sentence.split())
+        chunk_max_size = max_size * 2 if language.lower() == 'urdu' else max_size
+        
+        if current_length + new_length > chunk_max_size and current_chunk:
+            chunks.append('\n'.join(current_chunk) if language.lower() == 'urdu' else ' '.join(current_chunk))
             current_chunk = [sentence]
-            current_length = words
+            current_length = new_length
         else:
             current_chunk.append(sentence)
-            current_length += words
+            current_length += new_length
     
-    if current_chunk and current_length >= min_size:
-        chunks.append(' '.join(current_chunk))
+    if current_chunk:
+        chunks.append('\n'.join(current_chunk) if language.lower() == 'urdu' else ' '.join(current_chunk))
     
     return chunks
 
-def create_paragraph_chunks(text: str, max_size: int, min_size: int) -> list:
-    paragraphs = re.split(r'\n\s*\n|\s{2,}', text)
+def create_paragraph_chunks(text, max_size, min_size, language):
+    """Create paragraph-based chunks preserving original formatting."""
+    if language.lower() == 'urdu':
+        paragraphs = re.split(r'\n\s*\n', text)
+    else:
+        paragraphs = re.split(r'\n\s*\n|\s{2,}', text)
+    
     chunks = []
     current_chunk = []
     current_length = 0
@@ -145,186 +133,122 @@ def create_paragraph_chunks(text: str, max_size: int, min_size: int) -> list:
         if not para:
             continue
         
-        words = len(para.split())
-        if current_length + words > max_size and current_chunk:
-            if current_length >= min_size:
-                chunks.append(' '.join(current_chunk))
+        new_length = len(para) if language.lower() == 'urdu' else len(para.split())
+        chunk_max_size = max_size * 2 if language.lower() == 'urdu' else max_size
+        
+        if current_length + new_length > chunk_max_size and current_chunk:
+            chunks.append('\n\n'.join(current_chunk) if language.lower() == 'urdu' else ' '.join(current_chunk))
             current_chunk = [para]
-            current_length = words
+            current_length = new_length
         else:
             current_chunk.append(para)
-            current_length += words
+            current_length += new_length
     
-    if current_chunk and current_length >= min_size:
-        chunks.append(' '.join(current_chunk))
+    if current_chunk:
+        chunks.append('\n\n'.join(current_chunk) if language.lower() == 'urdu' else ' '.join(current_chunk))
     
     return chunks
 
-def create_chunks(text: str, strategy: str) -> list:
+def create_chunks(text, strategy, language):
+    """Create chunks using specified strategy."""
     if not text:
         return []
     
-    chunk_funcs = {
-        'fixed': lambda: create_fixed_chunks(
-            text,
-            CHUNK_CONFIGS['fixed']['size'],
-            CHUNK_CONFIGS['fixed']['overlap']
-        ),
-        'sentence': lambda: create_sentence_chunks(
-            text,
-            CHUNK_CONFIGS['sentence']['max_size'],
-            CHUNK_CONFIGS['sentence']['min_size']
-        ),
-        'paragraph': lambda: create_paragraph_chunks(
-            text,
-            CHUNK_CONFIGS['paragraph']['max_size'],
-            CHUNK_CONFIGS['paragraph']['min_size']
-        )
-    }
+    config = CHUNK_CONFIGS[strategy]
     
-    chunks = chunk_funcs.get(strategy, lambda: [])()
-    logger.info(f"Created {len(chunks)} chunks using {strategy} strategy")
+    if strategy == 'fixed':
+        chunks = create_fixed_chunks(text, config['size'], config['overlap'], language)
+    elif strategy == 'sentence':
+        chunks = create_sentence_chunks(text, config['max_size'], config['min_size'], language)
+    else:
+        chunks = create_paragraph_chunks(text, config['max_size'], config['min_size'], language)
+    
     return chunks
 
-def create_embeddings(chunks: list, model_info: dict) -> np.ndarray:
-    if not chunks:
-        return None
-    try:
-        embeddings = model_info['model'].encode(
-            chunks,
-            convert_to_tensor=True,
-            show_progress_bar=False
-        )
-        return embeddings.cpu().numpy()
-    except Exception as e:
-        logger.error(f"Error creating embeddings: {str(e)}")
-        return None
+def init_pinecone():
+    """Initialize Pinecone connection."""
+    load_dotenv()
+    pc = Pinecone(api_key=os.getenv('PINECONE_API_KEY'))
+    return pc.Index("medical-qa-768d"), pc.Index("medical-qa-384d")
 
-def store_vectors(vectors: list, index, namespace: str) -> int:
-    if not vectors or len(vectors[0][1]) not in [384, 768]:
-        return 0
-    
-    total_stored = 0
-    for i in range(0, len(vectors), BATCH_SIZE):
-        batch = vectors[i:i + BATCH_SIZE]
-        for attempt in range(MAX_RETRIES):
-            try:
-                index.upsert(vectors=batch, namespace=namespace)
-                total_stored += len(batch)
-                logger.info(f"Stored batch in {namespace}")
-                break
-            except:
-                if attempt < MAX_RETRIES - 1:
-                    time.sleep(RETRY_DELAY ** (attempt + 1))
-    
-    return total_stored
+def init_models():
+    """Initialize all models."""
+    return {
+        name: SentenceTransformer(config['path'])
+        for name, config in MODEL_CONFIGS.items()
+    }
 
-def process_document(pdf_path: str, language: str, models: dict, index_768d, index_384d) -> list:
+def process_document(pdf_path, language, models, index_768d, index_384d):
+    """Process a single document with all strategies."""
+    # Read PDF
+    text = read_pdf(pdf_path, language)
+    if not text:
+        return []
+    
+    source_name = Path(pdf_path).name
     results = []
-    text = read_pdf(pdf_path)
-    if not text:
-        return results
-    
-    text = clean_text(text)
-    if not text:
-        return results
-    
-    for model_name, model_info in models.items():
-        logger.info(f"Processing with {model_name}")
-        
-        for strategy in CHUNK_CONFIGS.keys():
-            logger.info(f"Using strategy: {strategy}")
-            chunks = create_chunks(text, strategy)
-            if not chunks:
-                logger.warning(f"No chunks created for {model_name} with {strategy}")
-                continue
-            
-            logger.info(f"Created {len(chunks)} chunks, attempting to create embeddings with {model_name}")
-            embeddings = create_embeddings(chunks, model_info)
-            if embeddings is None:
-                logger.error(f"Failed to create embeddings for {model_name}")
-                continue
-            
-            logger.info(f"Successfully created embeddings with shape: {embeddings.shape}")
-            timestamp = datetime.now().isoformat()
-            vectors = [
-                (
-                    f"{pdf_path.name}_{timestamp}_{strategy}_{i}",
-                    embedding.tolist(),
-                    {
-                        'text': chunk,
-                        'source': pdf_path.name,
-                        'timestamp': timestamp,
-                        'model': model_name,
-                        'language': language,
-                        'chunk_strategy': strategy,
-                        'chunk_index': i,
-                        'chunk_size': len(chunk.split())
-                    }
-                )
-                for i, (chunk, embedding) in enumerate(zip(chunks, embeddings))
-            ]
-            
-            namespace = get_namespace(model_name, language, strategy)
-            index = index_768d if model_info['dimension'] == 768 else index_384d
-            logger.info(f"Attempting to store vectors in {namespace} using {'768d' if model_info['dimension'] == 768 else '384d'} index")
-            stored = store_vectors(vectors, index, namespace)
-            
-            if stored > 0:
-                results.append({
-                    'file': pdf_path.name,
-                    'language': language,
-                    'model': model_name,
-                    'chunk_strategy': strategy,
-                    'dimension': model_info['dimension'],
-                    'chunks': len(chunks),
-                    'stored': stored,
-                    'namespace': namespace,
-                    'avg_chunk_size': sum(len(c.split()) for c in chunks) / len(chunks)
-                })
+
+    for strategy in CHUNK_CONFIGS.keys():
+        chunks = create_chunks(text, strategy, language)
+        if not chunks:
+            continue
+
+        metadata_list = [{
+            'text': chunk,
+            'source': source_name,
+            'language': language,
+            'chunk_strategy': strategy,
+            'chunk_index': idx,
+            'chunk_size': len(chunk) if language.lower() == 'urdu' else len(chunk.split()),
+            'processing_timestamp': datetime.now().isoformat()
+        } for idx, chunk in enumerate(chunks)]
+
+        for model_name, model in models.items():
+            embeddings = model.encode(chunks)
+
+            if model_name in ['mpnet-base', 'all-mpnet']:
+                index = index_768d
             else:
-                logger.error(f"Failed to store any vectors for {model_name} with {strategy}")
-    
+                index = index_384d
+            
+            index.upsert(
+                vectors=zip(
+                    [f"{source_name}_{strategy}_{model_name}_{i}" for i in range(len(chunks))],
+                    embeddings.tolist(),
+                    metadata_list
+                )
+            )
+
     return results
 
-def process_directory(data_dir: str, output_dir: str):
+def process_directory(data_dir):
+    """Process all documents in directory."""
+    # Initialize
+    print("Initializing Pinecone and models...")
     index_768d, index_384d = init_pinecone()
     models = init_models()
     
-    all_results = []
-    data_dir = Path(data_dir)
+    # Process all PDFs
+    pdf_files = list(Path(data_dir).rglob("*.pdf"))
+    print(f"\nFound {len(pdf_files)} PDF files to process")
     
-    for language in ['english', 'urdu']:
-        pdf_dir = data_dir / language
-        if not pdf_dir.exists():
-            continue
-        
-        for pdf_file in pdf_dir.glob('*.pdf'):
-            logger.info(f"Processing {pdf_file}")
-            results = process_document(
-                pdf_file, 
-                language, 
-                models, 
-                index_768d, 
-                index_384d
-            )
-            all_results.extend(results)
-    
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_file = Path(output_dir) / f'processing_results_{timestamp}.json'
-    
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(all_results, f, indent=2, ensure_ascii=False)
-    
-    logger.info(f"Results saved to {output_file}")
-
-def main():
-    script_dir = Path(__file__).parent.parent
-    data_dir = script_dir / "scrapper" / "data" / "medlineplus"
-    results_dir = script_dir / "rag_implementation" / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    
-    process_directory(data_dir, results_dir)
+    for pdf_file in pdf_files:
+        language = "urdu" if "urdu_" in pdf_file.name.lower() else "english"
+        print(f"\nProcessing {pdf_file.name} in {language}")
+        process_document(str(pdf_file), language, models, index_768d, index_384d)
 
 if __name__ == "__main__":
-    main() 
+    import sys
+    
+    default_data_dir = r"C:\Users\abidb\OneDrive\Desktop\Multilingual Knowledge Base\scrapper\data\medlineplus"
+    
+    if len(sys.argv) > 1:
+        data_dir = sys.argv[1]
+    else:
+        data_dir = default_data_dir
+    
+    if not os.path.isdir(data_dir):
+        print(f"Error: {data_dir} is not a valid directory")
+        sys.exit(1)
+    
+    process_directory(data_dir) 
